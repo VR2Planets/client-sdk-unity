@@ -29,6 +29,11 @@ namespace LiveKit
         private bool _disposed = false;
         private bool _started = false;
 
+        // Bumped by every stop: a start begun before it (a restart on resume that a pause interrupts,
+        // a restart racing a Stop) sees the change after each of its waits and gives up, instead of
+        // playing an AudioSource the stop destroyed.
+        private int _generation;
+
         /// <summary>
         /// Creates a new microphone source for the given device.
         /// </summary>
@@ -89,6 +94,8 @@ namespace LiveKit
 
         private IEnumerator StartMicrophone()
         {
+            var generation = _generation;
+
             // Validate that the GameObject is still valid before starting
             if (_sourceObject == null)
             {
@@ -151,11 +158,15 @@ namespace LiveKit
             // Wait for microphone to actually start producing data with a timeout
             const float timeout = 2f;
             float elapsed = 0f;
-            while (Microphone.GetPosition(_deviceName) <= 0 && elapsed < timeout)
+            while (Microphone.GetPosition(_deviceName) <= 0 && elapsed < timeout && generation == _generation)
             {
                 yield return new WaitForSeconds(0.05f);
                 elapsed += 0.05f;
             }
+
+            // A stop came during the wait: it ended the capture and destroyed this AudioSource.
+            if (generation != _generation || source == null)
+                yield break;
 
             if (Microphone.GetPosition(_deviceName) <= 0)
             {
@@ -180,6 +191,7 @@ namespace LiveKit
 
         private IEnumerator StopMicrophone()
         {
+            _generation++;
             if (Microphone.IsRecording(_deviceName))
                 Microphone.End(_deviceName);
 
@@ -232,7 +244,12 @@ namespace LiveKit
             // Wait for iOS audio session to be ready before attempting to restart.
             // On iOS, after app resumes from background, the audio session needs time to
             // recover from interruption. Poll for readiness instead of using arbitrary delay.
+            var generation = _generation;
             yield return WaitForMicrophoneReady();
+
+            // Paused or stopped again while waiting: the next resume restarts the microphone.
+            if (generation != _generation || !_started)
+                yield break;
 
             // A resume is a new audio path: drop whatever the processing stage buffered before.
             ResetAudioProcessing();
